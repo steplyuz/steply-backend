@@ -50,14 +50,17 @@ async def scan_subscription_events(db: AsyncSession, now: datetime | None = None
     for sub, plan_name in expiring:
         end = _aware(sub.end_date)
         days_left = max(1, math.ceil((end - now).total_seconds() / 86400))
-        for days in EXPIRY_REMINDER_DAYS:
-            if end > now + timedelta(days=days):
-                continue
-            stats["expiring_checked"] += 1
-            await emit_event(
-                db, "subscription_expiring", user_id=sub.user_id, ref=f"sub-{sub.id}-expiring-{days}",
-                variables={"plan": plan_name, "end_date": _format_date(end), "days": str(days_left)},
-            )
+        # Bir scan'da faqat ENG DOLZARB oyna (eng kichik kun) yuboriladi: obuna 12 soatda tugasa,
+        # "3 kun" va "1 kun" xabarlari birdan ketmasin. Kalit (ref) sub-id + oyna bo'yicha barqaror.
+        due = [d for d in EXPIRY_REMINDER_DAYS if end <= now + timedelta(days=d)]
+        if not due:
+            continue
+        days = min(due)
+        stats["expiring_checked"] += 1
+        await emit_event(
+            db, "subscription_expiring", user_id=sub.user_id, ref=f"sub-{sub.id}-expiring-{days}",
+            variables={"plan": plan_name, "end_date": _format_date(end), "days": str(days_left)},
+        )
 
     # 2) Yaqinda tugagan (boshqa faol obunasi bo'lmaganlarga)
     expired = (await db.execute(

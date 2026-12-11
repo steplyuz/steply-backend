@@ -51,6 +51,8 @@ async def put_skill_matrix(
     _: User = Depends(require_role(*ADMIN_ROLES)),
 ):
     t = _tier(tier)
+    if t == SubscriptionTier.FREE:
+        raise HTTPException(422, "FREE ko'nikmalari /admin/billing/free-plan orqali boshqariladi")
     given = {k.upper(): v for k, v in payload.skills.items()}
     unknown = set(given) - set(SKILL_NAMES)
     if unknown:
@@ -65,12 +67,18 @@ async def put_skill_matrix(
 
 @router.get("/limits")
 async def get_limits(db: AsyncSession = Depends(get_db), _: User = Depends(require_role(*ADMIN_ROLES))):
+    from app.modules.billing.free_plan import resolve_free_policy
     rows = {r.tier: r for r in (await db.execute(select(TierPracticeLimit))).scalars().all()}
-    return [{
-        "tier": t.value,
-        "weekly_limit": rows[t].weekly_limit if t in rows else None,
-        "monthly_limit": rows[t].monthly_limit if t in rows else None,
-    } for t in TIERS]
+    free = await resolve_free_policy(db)
+    out = []
+    for t in TIERS:
+        if t == SubscriptionTier.FREE:
+            out.append({"tier": t.value, "weekly_limit": free.practice_weekly_limit,
+                        "monthly_limit": free.practice_monthly_limit, "managed_by": "/admin/billing/free-plan"})
+        else:
+            out.append({"tier": t.value, "weekly_limit": rows[t].weekly_limit if t in rows else None,
+                        "monthly_limit": rows[t].monthly_limit if t in rows else None})
+    return out
 
 
 @router.put("/limits/{tier}")
@@ -81,6 +89,8 @@ async def put_limits(
     _: User = Depends(require_role(*ADMIN_ROLES)),
 ):
     t = _tier(tier)
+    if t == SubscriptionTier.FREE:
+        raise HTTPException(422, "FREE limitlari /admin/billing/free-plan orqali boshqariladi")
     row = (await db.execute(select(TierPracticeLimit).where(TierPracticeLimit.tier == t))).scalar_one_or_none()
     if row is None:
         row = TierPracticeLimit(tier=t)

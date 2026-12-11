@@ -411,10 +411,10 @@ async def ai_check_my_writing(
     ]
     purchased_answer_ids: set[int] = set()
     if billable_answers:
-        quota_before = await get_ai_quota(db, current_user.id)
+        quota_before = await get_ai_quota(db, current_user.id, feature="writing")
         subscription_units = min(len(billable_answers), quota_before["subscription_remaining"])
         purchased_answer_ids = {answer.id for answer in billable_answers[subscription_units:]}
-        await enforce_ai_quota(db, current_user.id, len(billable_answers))
+        await enforce_ai_quota(db, current_user.id, len(billable_answers), feature="writing")
     try:
         graded = await service.ai_grade_result(result_id, data.answer_id, purchased_answer_ids=purchased_answer_ids)
         # Serializatsiya try ichida: ResponseValidationError ham shu yerda ushlanadi.
@@ -543,13 +543,13 @@ async def submit_exam(
             if (answer.content or "").strip()
             and not is_task_copy((answer.content or "").strip(), task_text)
         ]
-        quota = await get_ai_quota(db, current_user.id)
+        quota = await get_ai_quota(db, current_user.id, feature="writing")
         if pending_answers and quota["remaining"] >= len(billable):
             purchased_answer_ids: set[int] = set()
             if billable:
                 subscription_units = min(len(billable), quota["subscription_remaining"])
                 purchased_answer_ids = {answer.id for answer in billable[subscription_units:]}
-                await enforce_ai_quota(db, current_user.id, len(billable))
+                await enforce_ai_quota(db, current_user.id, len(billable), feature="writing")
             result = await service.ai_grade_result(result.id, purchased_answer_ids=purchased_answer_ids)
         elif pending_answers:
             # No entitlement: explicitly signal that the submission is saved but not graded.

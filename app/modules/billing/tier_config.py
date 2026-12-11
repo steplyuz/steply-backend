@@ -62,12 +62,17 @@ async def tier_skill_enabled(db: AsyncSession, tier: SubscriptionTier, skill: st
 
 
 async def tier_skill_matrix(db: AsyncSession) -> dict[str, dict[str, bool]]:
+    """PLUS/PRO: TierSkillAccess (yoki standart). FREE: FREE tarif sozlamasi (yagona manba)."""
+    from app.modules.billing.free_plan import resolve_free_policy
     rows = (await db.execute(select(TierSkillAccess.tier, TierSkillAccess.skill, TierSkillAccess.enabled))).all()
     stored = {(t, s): e for t, s, e in rows}
-    return {
+    free_skills = (await resolve_free_policy(db)).skills
+    out = {
         tier.value: {s: stored.get((tier, s), s in DEFAULT_SKILLS[tier]) for s in SKILL_NAMES}
-        for tier in TIERS
+        for tier in TIERS if tier != SubscriptionTier.FREE
     }
+    out[SubscriptionTier.FREE.value] = {s: s in free_skills for s in SKILL_NAMES}
+    return out
 
 
 async def test_tier_access(db: AsyncSession, tier: SubscriptionTier, skill: str, test_id) -> Optional[bool]:

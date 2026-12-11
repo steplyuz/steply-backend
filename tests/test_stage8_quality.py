@@ -183,17 +183,15 @@ async def test_exams_refresh_reuse_after_grace_revokes_family(env, monkeypatch):
 async def test_practice_quota_is_idempotent_per_test_and_capped():
     from app.modules.billing.entitlements import enforce_practice_limit
     from app.modules.auth.models import User, UserRole
-    from app.modules.billing.models import TierPracticeLimit, SubscriptionTier
+    from app.modules.billing.models import SubscriptionPlan, SubscriptionTier
 
     async with dbm.AsyncSessionLocal() as s:
         # This test's contract is a cap of five; the migration default is 20/week.
-        limits = await s.scalar(select(TierPracticeLimit).where(TierPracticeLimit.tier == SubscriptionTier.FREE))
-        if limits is None:
-            limits = TierPracticeLimit(tier=SubscriptionTier.FREE, weekly_limit=5, monthly_limit=None)
-            s.add(limits)
-        else:
-            limits.weekly_limit = 5
-            limits.monthly_limit = None
+        # FREE amaliyot limiti manbai — FREE tarif qatori (yagona manba, /admin/billing/free-plan).
+        free_plan = await s.scalar(select(SubscriptionPlan).where(SubscriptionPlan.tier == SubscriptionTier.FREE))
+        assert free_plan is not None, "FREE tarif migratsiyada seed qilinishi kerak"
+        free_plan.practice_weekly_limit = 5
+        free_plan.practice_monthly_limit = None
         user = User(global_role=UserRole.STUDENT, is_active=True)
         s.add(user)
         await s.commit()

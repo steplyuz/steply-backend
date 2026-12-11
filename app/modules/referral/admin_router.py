@@ -1,10 +1,11 @@
 """Admin: referal sozlamalari, statistika va ro'yxat."""
 import uuid
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -67,7 +68,14 @@ async def update_referral_settings(
 async def referral_stats(db: AsyncSession = Depends(get_db), _: User = Depends(require_role(*ADMIN_ROLES))):
     status_rows = (await db.execute(select(Referral.status, func.count(Referral.id)).group_by(Referral.status))).all()
     granted = await db.scalar(select(func.coalesce(func.sum(ReferralCredit.amount_total), 0))) or 0
-    remaining = await db.scalar(select(func.coalesce(func.sum(ReferralCredit.amount_remaining), 0))) or 0
+    # Faqat amalda mavjud kreditlar: muddati tugaganlari "qolgan" hisoblanmaydi (user summary bilan bir xil).
+    now = datetime.now(timezone.utc)
+    remaining = await db.scalar(
+        select(func.coalesce(func.sum(ReferralCredit.amount_remaining), 0)).where(
+            ReferralCredit.amount_remaining > 0,
+            or_(ReferralCredit.expires_at.is_(None), ReferralCredit.expires_at > now),
+        )
+    ) or 0
     top = (await db.execute(
         select(Referral.referrer_id, func.count(Referral.id).label("n"))
         .where(Referral.status == service.STATUS_QUALIFIED)
@@ -236,6 +244,9 @@ async def void_referral_endpoint(
         raise HTTPException(404, "Referal topilmadi")
     if ref.status == service.STATUS_VOIDED:
         raise HTTPException(409, "Referal allaqachon bekor qilingan")
-    await service.void_referral(db, ref, payload.reason)
+    try:
+        reversal = await service.void_referral(db, ref, payload.reason)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     await db.commit()
-    return _ref_row(ref)
+    return {**_ref_row(ref), "subscription_reversal": reversal}

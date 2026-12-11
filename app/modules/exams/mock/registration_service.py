@@ -129,6 +129,8 @@ async def list_open_sessions(
 async def register_for_session(
     db: AsyncSession, user_id: uuid.UUID, data: MockRegistrationCreate
 ) -> MockRegistration:
+    from app.modules.billing.free_plan import enforce_exam_limit
+    await enforce_exam_limit(db, user_id)
     # RACE FIX: sessiya qatorini qulflab olamiz (SELECT ... FOR UPDATE).
     # Ilgari capacity va "allaqachon ro'yxatdan o'tganmi" tekshiruvlari
     # oddiy SELECT bilan qilinib, keyin INSERT qilinardi — ikkita parallel

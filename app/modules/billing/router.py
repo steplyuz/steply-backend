@@ -6,7 +6,7 @@ from app.core.internal_auth import verify_internal_token
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, Query
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi.responses import FileResponse
 from app.core.file_storage import ensure_private_file, generated_name, private_path, safe_filename_for_header
@@ -237,7 +237,9 @@ class PromoValidateRequest(BaseModel):
 
 @router.get("/billing/plans", response_model=list[PlanPublic])
 async def list_plans(db: AsyncSession = Depends(get_db)):
-    rows = (await db.execute(select(SubscriptionPlan).where(SubscriptionPlan.is_active.is_(True)).order_by(SubscriptionPlan.price))).scalars().all()
+    rows = (await db.execute(select(SubscriptionPlan).where(
+        SubscriptionPlan.is_active.is_(True), SubscriptionPlan.tier != SubscriptionTier.FREE,
+    ).order_by(SubscriptionPlan.price))).scalars().all()
     return rows
 
 @router.get("/billing/products", response_model=list[ProductPublic])
@@ -270,6 +272,8 @@ async def activate_promo_subscription(data: PromoActivateRequest, user: User = D
     if promo.activates_plan_id is None or promo.discount_percent != 100:
         raise HTTPException(400, "Bu promo kod bepul obunani faollashtirmaydi")
     plan = await db.get(SubscriptionPlan, promo.activates_plan_id)
+    if plan is not None and plan.tier == SubscriptionTier.FREE:
+        raise HTTPException(422, "Bu promo FREE tarifga ulangan; u sotilmaydi")
     if not plan or not plan.is_active:
         raise HTTPException(404, "Faol tarif topilmadi")
     now = datetime.now(timezone.utc)
@@ -557,26 +561,38 @@ async def my_subscription(user: User = Depends(get_current_user), db: AsyncSessi
     result = await db.execute(select(UserSubscription).where(UserSubscription.user_id == user.id, UserSubscription.is_active.is_(True), UserSubscription.start_date <= now, UserSubscription.end_date > now).order_by(UserSubscription.end_date.desc()))
     return result.scalars().first()
 
+async def _cancel_live_subscriptions(db: AsyncSession, user_id) -> int:
+    """Foydalanuvchining HOZIR amaldagi obunalarini bekor qiladi (navbatdagi/kelajakdagi obunalarga tegmaydi).
+
+    Amaldagi obuna: is_active va start_date <= now < end_date. Bir vaqtda bir nechta amaldagi
+    obuna bo'lishi mumkin (masalan, PRO va PLUS) — ulardan birini o'chirish qolgan orqali
+    kirishni saqlab qoladi, shuning uchun barcha amaldagilari o'chiriladi.
+    Boshlanmagan (queued) obunalar o'z vaqtida avtomatik boshlanadi, ular saqlanib qoladi.
+    Qaytaradi: o'chirilgan obunalar soni.
+    """
+    from app.modules.billing.entitlements import lock_user_row
+    await lock_user_row(db, user_id)
+    now = datetime.now(timezone.utc)
+    rows = (await db.execute(
+        select(UserSubscription).where(
+            UserSubscription.user_id == user_id,
+            UserSubscription.is_active.is_(True),
+            UserSubscription.start_date <= now,
+            UserSubscription.end_date > now,
+        )
+    )).scalars().all()
+    for sub in rows:
+        sub.is_active = False
+    await db.flush()
+    return len(rows)
+
+
 @router.post("/billing/me/subscription/cancel")
 async def cancel_my_subscription(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    """Foydalanuvchi o'z faol obunasini bekor qiladi."""
-    now = datetime.now(timezone.utc)
-    sub = (
-        await db.execute(
-            select(UserSubscription)
-            .where(
-                UserSubscription.user_id == user.id,
-                UserSubscription.is_active.is_(True),
-                UserSubscription.start_date <= now,
-                UserSubscription.end_date > now,
-            )
-            .order_by(UserSubscription.end_date.desc())
-            .limit(1)
-        )
-    ).scalars().first()
-    if not sub:
+    """Foydalanuvchi o'z faol obunasini bekor qiladi (barcha faol va navbatdagi obunalar)."""
+    cancelled = await _cancel_live_subscriptions(db, user.id)
+    if cancelled == 0:
         raise HTTPException(404, "Faol obuna topilmadi")
-    sub.is_active = False
     await db.commit()
     return {"message": "Faol obuna muvaffaqiyatli bekor qilindi", "is_active": False}
 
@@ -619,6 +635,9 @@ async def admin_grant_subscription(
     if user is None:
         raise HTTPException(404, "Foydalanuvchi topilmadi")
     plan = await db.get(SubscriptionPlan, data.plan_id)
+    if plan is not None:
+        from app.modules.billing.free_plan import ensure_sellable
+        ensure_sellable(plan)
     if plan is None or not plan.is_active:
         raise HTTPException(404, "Faol tarif topilmadi")
     now = datetime.now(timezone.utc)
@@ -655,6 +674,8 @@ async def admin_create_plan(data: PlanCreate, _: User = Depends(require_role(Use
 async def admin_update_plan(plan_id: int, data: PlanUpdate, _: User = Depends(require_role(UserRole.ADMIN, UserRole.SUPER_ADMIN)), db: AsyncSession = Depends(get_db)):
     plan = await db.get(SubscriptionPlan, plan_id)
     if not plan: raise HTTPException(404, "Tarif topilmadi")
+    if plan.tier == SubscriptionTier.FREE:
+        raise HTTPException(422, "FREE tarif /admin/billing/free-plan orqali boshqariladi")
     changes = data.model_dump(exclude_unset=True)
     if changes.get("tier") == SubscriptionTier.FREE:
         raise HTTPException(422, "FREE tarif sotuv mahsuloti sifatida saqlanmaydi")
@@ -664,6 +685,38 @@ async def admin_update_plan(plan_id: int, data: PlanUpdate, _: User = Depends(re
     for k, v in changes.items(): setattr(plan, k, v)
     await db.commit(); await db.refresh(plan)
     return plan
+
+@admin_router.delete("/plans/{plan_id}")
+async def admin_delete_plan(plan_id: int, _: User = Depends(require_role(UserRole.ADMIN, UserRole.SUPER_ADMIN)), db: AsyncSession = Depends(get_db)):
+    """Tarifni faqat hech qayerda ishlatilmagan bo'lsa o'chiradi.
+
+    Foydalanuvchi obunasi, buyurtma, promo kod yoki referal mukofoti bog'langan bo'lsa,
+    o'chirish rad etiladi (tarixiy ma'lumot va to'lovlar buzilmasligi uchun) — o'rniga
+    `PATCH /plans/{id}` orqali `is_active=false` qilish kerak.
+    """
+    plan = await db.get(SubscriptionPlan, plan_id)
+    if plan is None:
+        raise HTTPException(404, "Tarif topilmadi")
+    if plan.tier == SubscriptionTier.FREE:
+        raise HTTPException(422, "FREE tarifni o'chirib bo'lmaydi; uni faolsizlantiring (/admin/billing/free-plan)")
+    from app.modules.referral.models import ReferralSettings
+    in_use = {
+        "obunalar": await db.scalar(select(func.count(UserSubscription.id)).where(UserSubscription.plan_id == plan_id)),
+        "buyurtmalar": await db.scalar(select(func.count(BillingOrder.id)).where(
+            BillingOrder.product_type == BillingProductType.SUBSCRIPTION,
+            BillingOrder.product_id == str(plan_id),
+        )),
+        "promo kodlar": await db.scalar(select(func.count(PromoCode.id)).where(PromoCode.activates_plan_id == plan_id)),
+        "referal mukofoti": await db.scalar(select(func.count(ReferralSettings.id)).where(ReferralSettings.reward_plan_id == plan_id)),
+    }
+    used = {label: int(n or 0) for label, n in in_use.items() if n}
+    if used:
+        details = ", ".join(f"{label}: {n}" for label, n in used.items())
+        raise HTTPException(409, f"Tarif ishlatilgan ({details}). O'chirish o'rniga tarifni faolsizlantiring.")
+    await db.delete(plan)
+    await db.commit()
+    return {"deleted": True, "id": plan_id}
+
 
 @admin_router.get("/promo-codes", response_model=list[PromoCodePublic])
 async def admin_list_promo_codes(_: User = Depends(require_role(UserRole.ADMIN, UserRole.SUPER_ADMIN)), db: AsyncSession = Depends(get_db)):
@@ -891,24 +944,10 @@ async def admin_cancel_user_subscription(
     _: User = Depends(require_role(UserRole.ADMIN, UserRole.SUPER_ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """Admin foydalanuvchining faol obunasini bekor qiladi."""
-    now = datetime.now(timezone.utc)
-    sub = (
-        await db.execute(
-            select(UserSubscription)
-            .where(
-                UserSubscription.user_id == user_id,
-                UserSubscription.is_active.is_(True),
-                UserSubscription.start_date <= now,
-                UserSubscription.end_date > now,
-            )
-            .order_by(UserSubscription.end_date.desc())
-            .limit(1)
-        )
-    ).scalars().first()
-    if not sub:
+    """Admin foydalanuvchining barcha faol va navbatdagi obunalarini bekor qiladi."""
+    cancelled = await _cancel_live_subscriptions(db, user_id)
+    if cancelled == 0:
         raise HTTPException(404, "Foydalanuvchida faol obuna topilmadi")
-    sub.is_active = False
     await db.commit()
     return {"message": "Foydalanuvchi faol obunasi bekor qilindi", "is_active": False}
 

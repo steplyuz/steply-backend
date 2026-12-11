@@ -18,7 +18,11 @@ class PlanPublic(BaseModel):
     duration_days: int
     tier: SubscriptionTier
     ai_limit: int
-    exam_limit: int
+    exam_limit: Optional[int] = None
+    practice_weekly_limit: Optional[int] = None
+    practice_monthly_limit: Optional[int] = None
+    writing_ai_limit: Optional[int] = None
+    speaking_ai_limit: Optional[int] = None
     included_skills: list[str] = []
     ai_enabled: bool = False
     discount_percent: int = 0

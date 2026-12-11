@@ -125,15 +125,35 @@ async def export_users(_: User = _admin_dep, service: AdminService = Depends(_ge
 
 @router.get("/users", response_model=List[AdminUserSummary])
 async def admin_users(search: Optional[str] = Query(None, max_length=100), role: Optional[UserRole] = None, is_active: Optional[bool] = None, registration_method: Optional[str] = Query(None, max_length=24), offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200), db: AsyncSession = Depends(get_db), _: User = _admin_dep):
+    """Foydalanuvchilar ro'yxati.
+
+    search: ID (UUID), ism, username, email, telefon yoki MK ID bo'yicha qidirish.
+    """
+    from app.modules.auth.models import UserContact
     stmt = select(User).options(selectinload(User.profile)).order_by(User.created_at.desc()).offset(offset).limit(limit)
     if role is not None: stmt = stmt.where(User.global_role == role)
     if is_active is not None: stmt = stmt.where(User.is_active.is_(is_active))
     if registration_method: stmt = stmt.where(User.registration_method == registration_method)
     if search:
-        q=f"%{search.strip()}%"
-        # MK ID bo'yicha qidiruv endi mock_registrations orqali ketadi.
-        stmt=stmt.outerjoin(UserProfile).outerjoin(MockRegistration, MockRegistration.user_id==User.id).where(or_(UserProfile.full_name.ilike(q), UserProfile.username.ilike(q), MockRegistration.student_id.ilike(q)))
-    rows=(await db.execute(stmt)).scalars().unique().all()
+        s = search.strip()
+        # UUID formatdagi qidiruv: to'g'ridan-to'g'ri User.id bo'yicha.
+        try:
+            uid = uuid.UUID(s)
+            stmt = stmt.where(User.id == uid)
+        except ValueError:
+            q = f"%{s}%"
+            # Ism, username, MK ID yoki kontakt (email/telefon) bo'yicha qidiruv.
+            stmt = stmt.outerjoin(UserProfile).outerjoin(
+                MockRegistration, MockRegistration.user_id == User.id
+            ).outerjoin(UserContact, UserContact.user_id == User.id).where(
+                or_(
+                    UserProfile.full_name.ilike(q),
+                    UserProfile.username.ilike(q),
+                    MockRegistration.student_id.ilike(q),
+                    UserContact.value.ilike(q),
+                )
+            )
+    rows = (await db.execute(stmt)).scalars().unique().all()
     mk_ids = await _latest_mk_ids(db, [u.id for u in rows])
     return [AdminUserSummary(id=u.id,registration_method=u.registration_method,is_active=u.is_active,global_role=u.global_role,full_name=u.profile.full_name if u.profile else None,username=u.profile.username if u.profile else None,mk_id=mk_ids.get(u.id),created_at=u.created_at) for u in rows]
 

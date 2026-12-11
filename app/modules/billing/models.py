@@ -60,7 +60,15 @@ class SubscriptionPlan(Base):
     # Umumiy AI kreditlar: bir kalendar oyda Writing (1 javob = 1 kredit) va Speaking (1 baholash = 1 kredit)
     # uchun BITTA umumiy pool. 0 = AI yo'q.
     ai_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    exam_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # To'liq imtihon limiti (oylik registratsiyalar). Faqat FREE tarif uchun majburiy qo'llanadi.
+    # NULL = cheklanmagan (faqat FREE). Pullik tariflarda hozircha qo'llanilmaydi.
+    exam_limit: Mapped[Optional[int]] = mapped_column(Integer, default=0, nullable=True)
+    # FREE tarif uchun amaliyot (practice) kvotasi; NULL = cheklanmagan. Pullik tariflar TierPracticeLimit'dan.
+    practice_weekly_limit: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    practice_monthly_limit: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # FREE tarif uchun oylik AI cheklovlari (ai_limit pool ichida); NULL = faqat umumiy pool.
+    writing_ai_limit: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    speaking_ai_limit: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     # Tarifga xos imkoniyatlar; FREE/PLUS/PRO faqat legacy/default daraja sifatida qoladi.
     included_skills: Mapped[list] = mapped_column(JSON, default=lambda: ["READING", "LISTENING", "WRITING"], nullable=False)
     ai_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -280,3 +288,76 @@ class PromoCodeUsage(Base):
     promo_code_id: Mapped[int] = mapped_column(ForeignKey("promo_codes.id", ondelete="CASCADE"), index=True)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True, native_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), index=True)
     __table_args__ = (UniqueConstraint("promo_code_id", "user_id", name="uq_promo_user"),)
+
+
+class UserPlanEvent(Base):
+    """Admin tomonidan foydalanuvchi tarifini o'zgartirish tarixi (assign_plan / assign_free)."""
+
+    __tablename__ = "user_plan_events"
+    __table_args__ = (CheckConstraint("action IN ('assign_plan', 'assign_free')", name="ck_user_plan_event_action"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True, native_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    admin_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True, native_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    action: Mapped[str] = mapped_column(String(20), nullable=False)
+    plan_id: Mapped[Optional[int]] = mapped_column(ForeignKey("subscription_plans.id", ondelete="SET NULL"), nullable=True)
+    plan_name: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    duration_days: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class UserLimitOverride(Base):
+    """Foydalanuvchiga individual limit (umumiy tarif limitidan ustun).
+
+    Ustuvorlik: individual override -> faol pullik obuna tarifi -> FREE tarif.
+    Qatorlar hech qachon o'chirilmaydi: bekor qilish revoked_at/revoked_by bilan qayd etiladi (tarix).
+    expires_at o'tgach override avtomatik faolsiz bo'ladi.
+    """
+
+    __tablename__ = "user_limit_overrides"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('practice_weekly', 'practice_monthly', 'ai_pool', 'writing_ai', 'speaking_ai', 'exam')",
+            name="ck_user_limit_override_kind",
+        ),
+        CheckConstraint("value >= 0", name="ck_user_limit_override_value"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True, native_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    value: Mapped[int] = mapped_column(Integer, nullable=False)
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True, native_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True, native_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+
+class AdminAuditLog(Base):
+    """Admin o'zgarishlari audit jurnali (kim, qachon, nima, qaysi foydalanuvchi uchun)."""
+
+    __tablename__ = "admin_audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    actor_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True, native_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    action: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    target_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True, native_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    payload: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

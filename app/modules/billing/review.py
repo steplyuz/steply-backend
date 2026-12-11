@@ -25,7 +25,13 @@ async def grant_subscription(db: AsyncSession, user_id, plan: SubscriptionPlan, 
 
     - Shu tarifdagi faol obuna bo'lsa — muddat uzaytiriladi (navbatga qo'shiladi).
     - Boshqa tarif bo'lsa — darhol boshlanadi, shunda limitlar va ko'nikmalar qo'shiladi.
+
+    Parallellik: avval foydalanuvchi qatori qulflanadi, shundan keyin muddat o'qiladi (eski holatga tayanmaslik uchun).
     """
+    from app.modules.billing.entitlements import lock_user_row
+    from app.modules.billing.free_plan import ensure_sellable
+    ensure_sellable(plan)
+    await lock_user_row(db, user_id)
     same = (await db.execute(select(UserSubscription).where(
         UserSubscription.user_id == user_id,
         UserSubscription.plan_id == plan.id,

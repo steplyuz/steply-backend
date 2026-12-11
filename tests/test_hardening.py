@@ -213,7 +213,7 @@ async def test_plan_patch_changes_only_sent_fields(env):
     admin = await mk_user(UserRole.ADMIN)
     async with dbm.AsyncSessionLocal() as s:
         p = SubscriptionPlan(name=f"old-{uuid.uuid4().hex[:6]}", price=70000, duration_days=90,
-                             tier=SubscriptionTier.PREMIUM, ai_limit=5, exam_limit=2, is_active=False)
+                             tier=SubscriptionTier.PLUS, ai_limit=5, exam_limit=2, is_active=False)
         s.add(p); await s.commit()
         pid = p.id
     r = await env.patch(f"{API}/admin/billing/plans/{pid}", json={"price": 80000}, headers=H(admin))

@@ -14,7 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.staticfiles import StaticFilesz
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -52,6 +52,7 @@ from app.modules.referral.router import router as referral_router  # noqa: E402
 from app.modules.referral.admin_router import router as admin_referral_router  # noqa: E402
 from app.modules.notifications.router import admin_router as admin_notifications_router, internal_router as internal_notifications_router, public_router as notifications_public_router, inbox_router as notifications_inbox_router  # noqa: E402
 from app.modules.billing.credit_admin import router as admin_credit_router  # noqa: E402
+from app.modules.billing.free_plan_admin import free_router as admin_free_plan_router, user_router as admin_user_plan_router, audit_router as admin_audit_router  # noqa: E402
 from app.modules.billing.subscription_admin import router as admin_subscriptions_router  # noqa: E402
 from app.modules.analysis.router import router as analysis_router, admin_router as admin_analysis_router
 from app.modules.exams.auth.router import router as exams_auth_router, exams_router
@@ -230,6 +231,7 @@ api_routers = (
     admin_notifications_router, internal_notifications_router, notifications_public_router,
     notifications_inbox_router,
     admin_credit_router,
+    admin_free_plan_router, admin_user_plan_router, admin_audit_router,
     admin_subscriptions_router,
 )
 for router in api_routers:

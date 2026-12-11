@@ -70,6 +70,13 @@ async def _get_sub(db: AsyncSession, sub_id: int) -> UserSubscription:
     return sub
 
 
+async def _lock_owner(db: AsyncSession, sub: UserSubscription) -> None:
+    """Obuna egasini qulflaydi va qatorni yangidan o'qiydi (qulfdan oldin o'qilgan holat eskirgan bo'lishi mumkin)."""
+    from app.modules.billing.entitlements import lock_user_row
+    await lock_user_row(db, sub.user_id)
+    await db.refresh(sub)
+
+
 async def _row(db: AsyncSession, sub: UserSubscription) -> dict:
     plan_name = await db.scalar(select(SubscriptionPlan.name).where(SubscriptionPlan.id == sub.plan_id))
     full_name = await db.scalar(select(UserProfile.full_name).where(UserProfile.user_id == sub.user_id))
@@ -135,6 +142,7 @@ async def update_subscription(
     admin: User = Depends(require_role(*ADMIN_ROLES)),
 ):
     sub = await _get_sub(db, sub_id)
+    await _lock_owner(db, sub)
     changes: list[str] = []
     if data.plan_id is not None and data.plan_id != sub.plan_id:
         plan = await db.get(SubscriptionPlan, data.plan_id)
@@ -167,6 +175,7 @@ async def extend_subscription(
 ):
     """Muddatni N kunga uzaytiradi. Muddati tugagan bo‘lsa, hozirdan boshlab hisoblanadi va obuna faollashadi."""
     sub = await _get_sub(db, sub_id)
+    await _lock_owner(db, sub)
     now = _now()
     base = _utc(sub.end_date) if _utc(sub.end_date) > now else now
     new_end = base + timedelta(days=data.days)

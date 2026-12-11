@@ -123,7 +123,7 @@ def _aware(dt: datetime) -> datetime:
 async def test_premium_bought_during_pro_starts_now_and_stacks_with_pro():
     """Boshqa tarif sotib olinsa darhol boshlanadi: limitlar va ko'nikmalar qo'shiladi."""
     pro_plan = await _plan(SubscriptionTier.PRO)
-    premium_plan = await _plan(SubscriptionTier.PREMIUM)
+    premium_plan = await _plan(SubscriptionTier.PLUS)
     uid = await _user()
     now = datetime.now(timezone.utc)
     async with dbm.AsyncSessionLocal() as s:
@@ -145,7 +145,7 @@ async def test_premium_bought_during_pro_starts_now_and_stacks_with_pro():
 
 
 async def test_concurrent_approvals_do_not_stack_on_same_start():
-    plan = await _plan(SubscriptionTier.PREMIUM, days=30)
+    plan = await _plan(SubscriptionTier.PLUS, days=30)
     uid = await _user()
     orders = [await _order(uid, plan) for _ in range(4)]
 

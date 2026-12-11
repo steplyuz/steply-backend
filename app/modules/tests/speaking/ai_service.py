@@ -39,7 +39,7 @@ async def start_job(db: AsyncSession, user_id, attempt_id: int) -> tuple[Speakin
     # Foydalanuvchi qatorini qulflaymiz: parallel so'rovlar kvotani ikki marta sarflamasin.
     await db.execute(update(User).where(User.id == user_id).values(updated_at=User.updated_at))
     # Umumiy AI kredit pool'idan 1 birlik: oylik obuna limiti, so'ng sotib olingan kreditlar.
-    purchased = await enforce_ai_quota(db, user_id, 1, feature="Speaking")
+    purchased = await enforce_ai_quota(db, user_id, 1, feature="speaking")
     if existing:
         # Xato bilan tugagan job: birlik qaytarilgan edi, qayta urinish yangi birlik yechadi.
         job = existing

@@ -22,6 +22,8 @@ from .models import GlobalPracticeUsageLog, SubscriptionPlan, SubscriptionTier, 
 from .tier_config import test_tier_access, tier_skill_enabled
 
 SKILLS = ("READING", "LISTENING", "WRITING", "SPEAKING")
+from app.modules.billing.limit_overrides import override_value
+
 PRODUCT_TIMEZONE = ZoneInfo("Asia/Tashkent")
 
 
@@ -46,7 +48,9 @@ async def plan_allows_skill(db: AsyncSession, user_id, skill: str) -> bool:
     )).all()
 
     if not rows:
-        return await tier_skill_enabled(db, SubscriptionTier.FREE, skill)
+        # Obunasi yo'q: FREE tarif sozlamasi (DB) — qattiq kodlangan standart yo'q.
+        from app.modules.billing.free_plan import resolve_free_policy
+        return skill.upper() in (await resolve_free_policy(db)).skills
 
     skill_upper = skill.upper()
     for _sub, plan in rows:
@@ -107,6 +111,16 @@ async def get_active_subscription(db: AsyncSession, user_id):
     ).scalars().first()
 
 
+async def lock_user_row(db: AsyncSession, user_id) -> None:
+    """Foydalanuvchi qatorini yozish-qulfi bilan band qiladi.
+
+    Obuna sanalarini o'qib-yozadigan har bir yo'l (to'lov, void, bekor qilish, admin tahrir) SHU chaqiruvni
+    o'qishlardan OLDIN bajarishi kerak. SQLite'da birinchi yozish tranzaksiyani seriallashtiradi:
+    ikkinchi tranzaksiya qulf bo'shagunicha kutadi va keyin yangi holatni o'qiydi (eski o'qish yo'q).
+    """
+    await db.execute(update(User).where(User.id == user_id).values(updated_at=User.updated_at))
+
+
 async def get_active_subscriptions(db: AsyncSession, user_id) -> list[UserSubscription]:
     """Hozir faol BARCHA obunalar (bir nechta tarif bir vaqtda bo'lishi mumkin)."""
     now = datetime.now(timezone.utc)
@@ -164,9 +178,24 @@ async def ensure_practice_access(db: AsyncSession, user_id, test, skill: str) ->
 
 
 async def get_limits(db: AsyncSession, tier: SubscriptionTier) -> tuple[Optional[int], Optional[int]]:
-    """Umumiy practice (barcha skilllar) haftalik va oylik limiti."""
+    """Umumiy practice (barcha skilllar) haftalik va oylik limiti.
+
+    FREE: FREE tarif sozlamasidan (yagona manba). Pullik tariflar: TierPracticeLimit.
+    """
+    if tier == SubscriptionTier.FREE:
+        from app.modules.billing.free_plan import resolve_free_policy
+        policy = await resolve_free_policy(db)
+        return policy.practice_weekly_limit, policy.practice_monthly_limit
     row = (await db.execute(select(TierPracticeLimit.weekly_limit, TierPracticeLimit.monthly_limit).where(TierPracticeLimit.tier == tier))).first()
     return (row[0], row[1]) if row else (None, None)
+
+
+async def get_limits_for_user(db: AsyncSession, user_id, tier: SubscriptionTier) -> tuple[Optional[int], Optional[int]]:
+    """Foydalanuvchining SAMARALI practice limiti: individual override -> tarif (get_limits)."""
+    weekly, monthly = await get_limits(db, tier)
+    w = await override_value(db, user_id, "practice_weekly")
+    m = await override_value(db, user_id, "practice_monthly")
+    return (w if w is not None else weekly), (m if m is not None else monthly)
 
 
 async def _count_week(db: AsyncSession, user_id, week_start: date) -> int:
@@ -192,22 +221,23 @@ async def enforce_practice_limit(
     if test is not None:
         await ensure_practice_access(db, user_id, test, skill)
     tier = await get_user_tier(db, user_id)
-    weekly_limit, monthly_limit = await get_limits(db, tier)
+    weekly_limit, monthly_limit = await get_limits_for_user(db, user_id, tier)
     week_start = _week_start()
 
-    # Reservation is idempotent per user/test/week, including callers that do not yet
-    # supply attempt_id. This prevents retries of the same practice request consuming quota.
-    existing_stmt = select(GlobalPracticeUsageLog.id).where(
-        GlobalPracticeUsageLog.user_id == user_id,
-        GlobalPracticeUsageLog.test_id == str(test_id),
-        GlobalPracticeUsageLog.week_start == week_start,
-    ).limit(1)
+    # Reservation is idempotent per attempt_id (retries of the same attempt do not consume
+    # quota again). Callers without attempt_id fall back to user/test/week idempotency.
     if attempt_id is not None:
+        # Yangi urinish (yangi attempt_id) har doim bitta birlik sarflaydi, hatto shu test
+        # shu hafta oldin ishlangan bo'lsa ham. Faqat shu attempt uchun takroriy chaqiruv
+        # ikkinchi marta sarflamaydi.
         existing_stmt = select(GlobalPracticeUsageLog.id).where(
-            (GlobalPracticeUsageLog.attempt_id == attempt_id)
-            | ((GlobalPracticeUsageLog.user_id == user_id)
-               & (GlobalPracticeUsageLog.test_id == str(test_id))
-               & (GlobalPracticeUsageLog.week_start == week_start))
+            GlobalPracticeUsageLog.attempt_id == attempt_id
+        ).limit(1)
+    else:
+        existing_stmt = select(GlobalPracticeUsageLog.id).where(
+            GlobalPracticeUsageLog.user_id == user_id,
+            GlobalPracticeUsageLog.test_id == str(test_id),
+            GlobalPracticeUsageLog.week_start == week_start,
         ).limit(1)
     exists = await db.scalar(existing_stmt)
     if exists is not None:
@@ -226,15 +256,19 @@ async def enforce_practice_limit(
 
 
 async def get_free_ai_limit(db: AsyncSession) -> int:
-    """FREE (obunasiz) foydalanuvchilar uchun oylik AI kredit. Yo'q bo'lsa 0 (AI yo'q)."""
-    from .models import TierAiLimit
-    value = await db.scalar(select(TierAiLimit.monthly_limit).where(TierAiLimit.tier == SubscriptionTier.FREE))
-    return int(value or 0)
+    """FREE (obunasiz) foydalanuvchilar uchun oylik umumiy AI pool — FREE tarif sozlamasidan. Yo'q/faolsiz bo'lsa 0."""
+    from app.modules.billing.free_plan import resolve_free_policy
+    return (await resolve_free_policy(db)).ai_limit
 
 
-async def get_ai_quota(db: AsyncSession, user_id) -> dict:
-    """Umumiy AI kreditlar (Writing + Speaking): oylik obuna kvotasi + xarid qilingan kreditlar."""
+async def get_ai_quota(db: AsyncSession, user_id, feature: Optional[str] = None) -> dict:
+    """Umumiy AI kreditlar (Writing + Speaking): oylik obuna kvotasi + xarid qilingan kreditlar.
+
+    feature = "writing" | "speaking" berilsa va foydalanuvchi FREE bo'lsa, FREE tarifdagi shu ko'nikma
+    uchun oylik cheklov ham hisobga olinadi (subscription_remaining shu bo'yicha kamayadi).
+    """
     from .models import AICreditGrant, AIUsage
+    feature = (feature or "").lower() or None
     subs = await get_active_subscriptions(db, user_id)
     tier = SubscriptionTier.FREE
     limit = 0
@@ -256,10 +290,32 @@ async def get_ai_quota(db: AsyncSession, user_id) -> dict:
         AICreditGrant.user_id == user_id,
         AICreditGrant.credits_remaining > 0,
     ))) or 0)
+    # Individual override ustun: pool va Writing/Speaking caps. Override bo'lmasa — tarif qoidasi.
+    policy = None
     if not subs:
-        # Obunasi yo'q (FREE) foydalanuvchi: admin belgilagan oylik AI limit
-        limit = await get_free_ai_limit(db)
+        # Obunasi yo'q (FREE): FREE tarif sozlamasi (deny-by-default)
+        from app.modules.billing.free_plan import resolve_free_policy
+        policy = await resolve_free_policy(db)
+        limit = policy.ai_limit
+    pool_override = await override_value(db, user_id, "ai_pool")
+    if pool_override is not None:
+        limit = pool_override
+    feature_cap = None
+    feature_used = None
+    if feature in ("writing", "speaking"):
+        feature_cap = await override_value(db, user_id, f"{feature}_ai")
+        if feature_cap is None and policy is not None:
+            feature_cap = policy.writing_ai_limit if feature == "writing" else policy.speaking_ai_limit
+        if feature_cap is not None:
+            feature_used = int((await db.scalar(select(func.count(AIUsage.id)).where(
+                AIUsage.user_id == user_id,
+                AIUsage.feature == feature,
+                AIUsage.billing_source == "subscription",
+                AIUsage.created_at >= month_start,
+            ))) or 0)
     subscription_remaining = max(0, limit - used)
+    if feature_cap is not None:
+        subscription_remaining = min(subscription_remaining, max(0, feature_cap - (feature_used or 0)))
     return {
         "enabled": subscription_remaining > 0 or purchased > 0,
         "monthly_limit": limit,
@@ -267,6 +323,9 @@ async def get_ai_quota(db: AsyncSession, user_id) -> dict:
         "subscription_remaining": subscription_remaining,
         "purchased_remaining": purchased,
         "remaining": subscription_remaining + purchased,
+        "feature": feature,
+        "feature_cap": feature_cap,
+        "feature_used_this_month": feature_used,
     }
 
 
@@ -280,7 +339,7 @@ async def enforce_ai_quota(db: AsyncSession, user_id, units: int = 1, feature: s
     units = max(1, int(units))
     # Serialize quota reservations across different Writing results for this user.
     await db.execute(update(User).where(User.id == user_id).values(updated_at=User.updated_at))
-    quota = await get_ai_quota(db, user_id)
+    quota = await get_ai_quota(db, user_id, feature=feature)
     monthly_units = min(units, quota["subscription_remaining"])
     purchased_needed = units - monthly_units
     if purchased_needed <= 0:
@@ -346,7 +405,7 @@ async def get_remaining_limits(db: AsyncSession, user_id) -> dict:
     tier = await get_user_tier(db, user_id)
     week_start = _week_start()
     month_start = _month_start()
-    weekly_limit, monthly_limit = await get_limits(db, tier)
+    weekly_limit, monthly_limit = await get_limits_for_user(db, user_id, tier)
     used_week = await _count_week(db, user_id, week_start)
     used_month = await _count_month(db, user_id)
     return {

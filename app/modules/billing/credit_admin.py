@@ -202,8 +202,8 @@ async def get_free_limit(
     db: AsyncSession = Depends(get_db),
     _: User = Depends(require_role(*ADMIN_ROLES)),
 ):
-    row = await db.scalar(select(TierAiLimit).where(TierAiLimit.tier == SubscriptionTier.FREE))
-    return {"tier": "free", "monthly_limit": int(row.monthly_limit) if row else 0}
+    from app.modules.billing.free_plan import resolve_free_policy
+    return {"tier": "free", "monthly_limit": (await resolve_free_policy(db)).ai_limit}
 
 
 @router.put("/free-limit")
@@ -212,11 +212,15 @@ async def set_free_limit(
     db: AsyncSession = Depends(get_db),
     _: User = Depends(require_role(*ADMIN_ROLES)),
 ):
-    row = await db.scalar(select(TierAiLimit).where(TierAiLimit.tier == SubscriptionTier.FREE))
+    from app.modules.billing.free_plan import get_free_plan_row
+    row = await get_free_plan_row(db)
     if row is None:
-        row = TierAiLimit(tier=SubscriptionTier.FREE, monthly_limit=payload.monthly_limit)
-        db.add(row)
-    else:
-        row.monthly_limit = payload.monthly_limit
+        raise HTTPException(409, "FREE tarif topilmadi: avval /admin/billing/free-plan orqali yarating")
+    row.ai_limit = payload.monthly_limit
+    row.ai_enabled = payload.monthly_limit > 0
+    if row.writing_ai_limit is not None and row.writing_ai_limit > payload.monthly_limit:
+        raise HTTPException(422, "Writing AI cheklovi yangi umumiy pool'dan katta; avval uni kamaytiring")
+    if row.speaking_ai_limit is not None and row.speaking_ai_limit > payload.monthly_limit:
+        raise HTTPException(422, "Speaking AI cheklovi yangi umumiy pool'dan katta; avval uni kamaytiring")
     await db.commit()
-    return {"tier": "free", "monthly_limit": row.monthly_limit}
+    return {"tier": "free", "monthly_limit": row.ai_limit}
